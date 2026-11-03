@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import hmac
 import json
+import logging
 import random
 import time
 import uuid
@@ -16,6 +17,8 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 from app.config import get_settings
 from app.models import Payment, PaymentStatus
 from app.schemas import PaymentOut
+
+log = logging.getLogger("processing")
 
 
 class WebhookError(Exception):
@@ -62,8 +65,9 @@ async def acquire_lease(sessions: async_sessionmaker, payment_id: uuid.UUID, own
 
     Duplicates of the same message (outbox is at-least-once) may be processed concurrently,
     even inside one consumer. Only the lease owner calls the gateway and sends the webhook;
-    the others step aside. The lease expires, so a crashed owner does not block the payment:
-    its unacked message is redelivered and taken over after `lease_seconds`.
+    the others wait. The lease expires, so a crashed owner does not block the payment: its
+    unacked message is redelivered, waits until the lease expires and then takes over.
+    Hence a handler that did not get the lease must NOT ack its message (see the consumer).
     """
     now = datetime.now(UTC)
     async with sessions.begin() as session:
@@ -97,10 +101,13 @@ async def process_payment(
     payment_id: uuid.UUID,
     owner: uuid.UUID | None = None,
     gateway=emulate_gateway,
-) -> None:
+) -> bool:
     """Idempotent: safe to run again for the same payment (redelivery, outbox duplicate, retry).
 
-    - A concurrent duplicate does nothing: the lease is held by another handler.
+    Returns True when there is nothing left to do for the payment, False when another handler
+    holds the lease: it is either still working or crashed, and the caller must try again later.
+
+    - A concurrent duplicate does nothing while the lease is held by another handler.
     - The gateway is called only while the payment is pending, and the result is written with a
       conditional UPDATE, so a payment is never charged twice.
     - The webhook is sent only if it was not delivered yet; a webhook failure on retry never
@@ -110,12 +117,14 @@ async def process_payment(
     """
     owner = owner or uuid.uuid4()
     if not await acquire_lease(sessions, payment_id, owner):
-        return
+        async with sessions() as session:
+            if await session.get(Payment, payment_id) is None:
+                log.warning("payment %s not found, nothing to process", payment_id)
+                return True
+        return False
     try:
         async with sessions() as session:
             payment = await session.get(Payment, payment_id)
-        if payment is None:
-            return  # the message refers to an unknown payment
 
         if payment.status is PaymentStatus.PENDING:
             result = await gateway()
@@ -136,5 +145,6 @@ async def process_payment(
                     .where(Payment.id == payment_id)
                     .values(webhook_delivered_at=datetime.now(UTC))
                 )
+        return True
     finally:
         await release_lease(sessions, payment_id, owner)

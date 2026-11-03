@@ -25,6 +25,14 @@ async def _open():
     return connection, queue, exchange
 
 
+def _decode(body: bytes):
+    # Invalid messages are dead-lettered too, so the body may be anything.
+    try:
+        return json.loads(body)
+    except ValueError:
+        return body[:500].decode("utf-8", "replace")
+
+
 async def list_messages(limit: int) -> list[dict]:
     connection, queue, _ = await _open()
     seen = []
@@ -37,7 +45,7 @@ async def list_messages(limit: int) -> list[dict]:
             seen.append(
                 {
                     "message_id": message.message_id,
-                    "body": json.loads(message.body),
+                    "body": _decode(message.body),
                     "reason": death[0].get("reason"),
                 }
             )

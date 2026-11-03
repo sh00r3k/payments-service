@@ -124,12 +124,16 @@ class FakeMessage:
         self.body = body if body is not None else f'{{"payment_id": "{uuid.uuid4()}"}}'.encode()
         self.acked = False
         self.rejected = None
+        self.nacked = None
 
     async def ack(self):
         self.acked = True
 
     async def reject(self, requeue=True):
         self.rejected = requeue
+
+    async def nack(self, requeue=True):
+        self.nacked = requeue
 
 
 async def test_consumer_retries_three_times_then_rejects_to_dlq(monkeypatch):
@@ -155,6 +159,7 @@ async def test_consumer_acks_after_transient_failure(monkeypatch):
         attempts.append(1)
         if len(attempts) == 1:
             raise RuntimeError("transient")
+        return True
 
     monkeypatch.setattr(consumer, "process_payment", fails_once)
     msg = FakeMessage()
@@ -240,3 +245,70 @@ async def test_webhook_is_signed_and_verifiable(sessions):
     ).hexdigest()
     assert request.headers["X-Signature"] == f"sha256={expected}"
     assert request.headers["X-Webhook-Id"] == f"{payment.id}:succeeded"
+
+
+async def _hold_lease(sessions, payment_id, seconds):
+    """Simulate a handler that took the lease and then crashed (kill -9, OOM, restart)."""
+    from datetime import UTC, datetime, timedelta
+
+    from sqlalchemy import update
+
+    async with sessions.begin() as s:
+        await s.execute(
+            update(Payment)
+            .where(Payment.id == payment_id)
+            .values(locked_by=uuid.uuid4(), locked_until=datetime.now(UTC) + timedelta(seconds=seconds))
+        )
+
+
+async def test_redelivery_after_owner_crash_waits_for_lease_and_finishes_payment(sessions, monkeypatch):
+    """Regression: the redelivered message used to be acked while the dead owner's lease was still
+    valid, leaving the payment pending forever."""
+    from functools import partial
+
+    from app.config import get_settings
+
+    payment = await make_payment(sessions)
+    await _hold_lease(sessions, payment.id, seconds=0.5)
+    monkeypatch.setattr(get_settings(), "lease_poll_interval", 0.1)
+
+    async def gateway():
+        return PaymentStatus.SUCCEEDED
+
+    calls = []
+    async with webhook_client(calls=calls) as http:
+        monkeypatch.setattr(consumer, "SessionFactory", sessions)
+        monkeypatch.setattr(consumer, "http", http)
+        monkeypatch.setattr(consumer, "process_payment", partial(process_payment, gateway=gateway))
+        msg = FakeMessage(body=f'{{"payment_id": "{payment.id}"}}'.encode())
+        await consumer.handle_payment(msg)
+
+    async with sessions() as s:
+        stored = await s.get(Payment, payment.id)
+    assert msg.acked is True
+    assert stored.status is PaymentStatus.SUCCEEDED
+    assert stored.webhook_delivered_at is not None
+    assert len(calls) == 1
+
+
+async def test_busy_lease_is_not_a_failed_attempt_and_message_is_requeued(sessions, monkeypatch):
+    from app.config import get_settings
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "lease_poll_interval", 0.05)
+    monkeypatch.setattr(settings, "lease_seconds", 0.1)
+
+    async def always_busy(*args, **kwargs):
+        return False
+
+    monkeypatch.setattr(consumer, "process_payment", always_busy)
+    msg = FakeMessage()
+    await consumer.handle_payment(msg)
+    assert msg.acked is False
+    assert msg.rejected is None  # not dead-lettered: nobody failed, the payment is just busy
+    assert msg.nacked is True  # back to the queue
+
+
+async def test_unknown_payment_is_acked(sessions):
+    async with webhook_client() as http:
+        assert await process_payment(sessions, http, uuid.uuid4()) is True

@@ -22,8 +22,11 @@ class Settings(BaseSettings):
     webhook_timeout: float = 5.0
     # Messages processed concurrently by one consumer (RabbitMQ prefetch). Keep below the DB pool size.
     prefetch_count: int = 10
-    # Processing lease: longer than gateway + webhook timeouts, so a live owner keeps it.
-    lease_seconds: int = 60
+    # Processing lease: longer than gateway (<=5s) + webhook (5s) timeouts, so a live owner keeps it.
+    # It is also how long a payment waits after its handler crashed before another one takes over.
+    lease_seconds: int = 30
+    # How often a duplicate checks whether the lease holder has finished or its lease has expired.
+    lease_poll_interval: float = 1.0
 
     # Gateway emulation
     gateway_min_delay: float = 2.0

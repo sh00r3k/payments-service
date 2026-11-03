@@ -3,7 +3,7 @@
 from fastapi import APIRouter, Request, Response, status
 from sqlalchemy import text
 
-from app.db import SessionFactory
+from app import db
 
 router = APIRouter(prefix="/health", tags=["health"])
 
@@ -17,7 +17,7 @@ async def live() -> dict:
 async def ready(request: Request, response: Response) -> dict:
     checks = {}
     try:
-        async with SessionFactory() as session:
+        async with db.SessionFactory() as session:
             await session.execute(text("SELECT 1"))
         checks["database"] = "ok"
     except Exception as exc:  # report, do not raise: the probe must answer

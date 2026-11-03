@@ -81,3 +81,25 @@ async def test_get_payment(client):
 async def test_liveness_needs_no_api_key(client):
     r = await client.get("/health/live")
     assert r.status_code == 200
+
+
+async def test_readiness_reports_dependencies(client, sessions, monkeypatch):
+    from app import db
+
+    monkeypatch.setattr(db, "SessionFactory", sessions)
+
+    class Broker:
+        def __init__(self, up):
+            self.up = up
+
+        async def ping(self, **kwargs):
+            return self.up
+
+    app = client._transport.app
+    app.state.broker = Broker(up=True)
+    r = await client.get("/health/ready")
+    assert r.status_code == 200 and r.json() == {"database": "ok", "broker": "ok"}
+
+    app.state.broker = Broker(up=False)
+    r = await client.get("/health/ready")
+    assert r.status_code == 503 and r.json()["broker"] == "error"
