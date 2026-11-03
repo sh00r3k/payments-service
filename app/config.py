@@ -9,6 +9,8 @@ class Settings(BaseSettings):
     database_url: str = "postgresql+asyncpg://payments:payments@localhost:5432/payments"
     rabbit_url: str = "amqp://guest:guest@localhost:5672/"
     api_key: str = "change-me"
+    # Shared secret for signing webhooks (HMAC-SHA256); the client verifies X-Signature with it.
+    webhook_secret: str = "change-me-too"
 
     # Outbox relay
     outbox_poll_interval: float = 0.5

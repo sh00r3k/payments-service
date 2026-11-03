@@ -216,3 +216,27 @@ def test_amount_formatting_does_not_change_idempotency_hash():
     a = PaymentCreate(**payment_body(amount="100"))
     b = PaymentCreate(**payment_body(amount="100.00"))
     assert request_hash(a) == request_hash(b)
+
+
+async def test_webhook_is_signed_and_verifiable(sessions):
+    import hashlib
+    import hmac
+
+    from app.config import get_settings
+
+    payment = await make_payment(sessions)
+    calls = []
+
+    async def gateway():
+        return PaymentStatus.SUCCEEDED
+
+    async with webhook_client(calls=calls) as http:
+        await process_payment(sessions, http, payment.id, gateway=gateway)
+
+    request = calls[0]
+    timestamp = request.headers["X-Webhook-Timestamp"]
+    expected = hmac.new(
+        get_settings().webhook_secret.encode(), f"{timestamp}.".encode() + request.content, hashlib.sha256
+    ).hexdigest()
+    assert request.headers["X-Signature"] == f"sha256={expected}"
+    assert request.headers["X-Webhook-Id"] == f"{payment.id}:succeeded"

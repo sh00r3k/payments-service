@@ -1,7 +1,11 @@
 """Payment processing used by the consumer. Kept free of broker code so it is testable directly."""
 
 import asyncio
+import hashlib
+import hmac
+import json
 import random
+import time
 import uuid
 from datetime import UTC, datetime, timedelta
 
@@ -25,10 +29,28 @@ async def emulate_gateway() -> PaymentStatus:
     return PaymentStatus.SUCCEEDED if random.random() < s.gateway_success_rate else PaymentStatus.FAILED
 
 
+def sign_webhook(body: bytes, timestamp: str, secret: str) -> str:
+    """HMAC-SHA256 over "<timestamp>.<body>". The timestamp in the signed string lets the receiver
+    reject replays of an old webhook, the signature proves it came from this service."""
+    return hmac.new(secret.encode(), f"{timestamp}.".encode() + body, hashlib.sha256).hexdigest()
+
+
 async def send_webhook(client: httpx.AsyncClient, payment: Payment) -> None:
-    body = PaymentOut.model_validate(payment).model_dump(mode="json")
+    body = json.dumps(
+        PaymentOut.model_validate(payment).model_dump(mode="json"), separators=(",", ":")
+    ).encode()
+    timestamp = str(int(time.time()))
+    headers = {
+        "Content-Type": "application/json",
+        "X-Webhook-Timestamp": timestamp,
+        "X-Signature": "sha256=" + sign_webhook(body, timestamp, get_settings().webhook_secret),
+        # The same id on every retry: the receiver can deduplicate deliveries.
+        "X-Webhook-Id": f"{payment.id}:{payment.status.value}",
+    }
     try:
-        response = await client.post(payment.webhook_url, json=body, timeout=get_settings().webhook_timeout)
+        response = await client.post(
+            payment.webhook_url, content=body, headers=headers, timeout=get_settings().webhook_timeout
+        )
     except httpx.HTTPError as exc:
         raise WebhookError(f"webhook request failed: {exc}") from exc
     if response.status_code >= 300:

@@ -76,3 +76,8 @@ async def test_get_payment(client):
 
     missing = await client.get("/api/v1/payments/00000000-0000-0000-0000-000000000000", headers=API_KEY)
     assert missing.status_code == 404
+
+
+async def test_liveness_needs_no_api_key(client):
+    r = await client.get("/health/live")
+    assert r.status_code == 200
