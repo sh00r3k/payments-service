@@ -1,0 +1,57 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: payments
+      POSTGRES_PASSWORD: payments
+      POSTGRES_DB: payments
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U payments"]
+      interval: 3s
+      retries: 20
+
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    hostname: rabbitmq
+    # Run as the rabbitmq user from the start: under rootless podman the entrypoint creates
+    # the Erlang cookie as root and the server then cannot read it. Harmless under Docker.
+    user: rabbitmq
+    ports:
+      - "15672:15672"  # management UI: guest / guest
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      retries: 20
+
+  api:
+    build: .
+    image: payments-service:local
+    command: sh -c "alembic upgrade head && uvicorn app.api:app --host 0.0.0.0 --port 8000"
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://payments:payments@postgres:5432/payments
+      RABBIT_URL: amqp://guest:guest@rabbitmq:5672/
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres: {condition: service_healthy}
+      rabbitmq: {condition: service_healthy}
+
+  consumer:
+    build: .
+    image: payments-service:local
+    command: faststream run app.consumer:app
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://payments:payments@postgres:5432/payments
+      RABBIT_URL: amqp://guest:guest@rabbitmq:5672/
+    depends_on:
+      api: {condition: service_started}  # api applies migrations
+      rabbitmq: {condition: service_healthy}
+
+  webhook-sink:
+    build: .
+    image: payments-service:local
+    command: uvicorn app.webhook_sink:app --host 0.0.0.0 --port 9000
+    environment:
+      FAIL_RATE: ${FAIL_RATE:-0}

@@ -1,0 +1,164 @@
+import uuid
+from types import SimpleNamespace
+
+import httpx
+import pytest
+
+from app import consumer
+from app.models import Payment, PaymentStatus
+from app.outbox import publish_batch
+from app.processing import WebhookError, process_payment
+from app.schemas import PaymentCreate
+from app.services import create_payment
+from tests.conftest import payment_body
+
+
+async def make_payment(sessions, key="p1"):
+    async with sessions() as s:
+        return await create_payment(s, PaymentCreate(**payment_body()), key)
+
+
+def webhook_client(status=200, calls=None):
+    def handler(request: httpx.Request) -> httpx.Response:
+        if calls is not None:
+            calls.append(request)
+        return httpx.Response(status)
+
+    return httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+
+async def test_processing_sets_status_and_delivers_webhook(sessions):
+    payment = await make_payment(sessions)
+    calls = []
+
+    async def gateway():
+        return PaymentStatus.SUCCEEDED
+
+    async with webhook_client(calls=calls) as http:
+        await process_payment(sessions, http, payment.id, gateway=gateway)
+
+    async with sessions() as s:
+        stored = await s.get(Payment, payment.id)
+    assert stored.status is PaymentStatus.SUCCEEDED
+    assert stored.processed_at is not None
+    assert stored.webhook_delivered_at is not None
+    assert len(calls) == 1
+    assert calls[0].url == "https://client.example/webhook"
+
+
+async def test_redelivered_message_does_not_charge_or_notify_twice(sessions):
+    payment = await make_payment(sessions)
+    charges, calls = [], []
+
+    async def gateway():
+        charges.append(1)
+        return PaymentStatus.SUCCEEDED
+
+    async with webhook_client(calls=calls) as http:
+        await process_payment(sessions, http, payment.id, gateway=gateway)
+        await process_payment(sessions, http, payment.id, gateway=gateway)
+
+    assert len(charges) == 1
+    assert len(calls) == 1
+
+
+async def test_webhook_failure_retry_does_not_charge_again(sessions):
+    payment = await make_payment(sessions)
+    charges = []
+
+    async def gateway():
+        charges.append(1)
+        return PaymentStatus.FAILED
+
+    async with webhook_client(status=500) as http:
+        with pytest.raises(WebhookError):
+            await process_payment(sessions, http, payment.id, gateway=gateway)
+
+    async with sessions() as s:
+        stored = await s.get(Payment, payment.id)
+    assert stored.status is PaymentStatus.FAILED  # the result is saved even though the webhook failed
+    assert stored.webhook_delivered_at is None
+
+    async with webhook_client(status=200) as http:
+        await process_payment(sessions, http, payment.id, gateway=gateway)
+
+    assert len(charges) == 1
+    async with sessions() as s:
+        assert (await s.get(Payment, payment.id)).webhook_delivered_at is not None
+
+
+async def test_outbox_relay_publishes_and_marks_events(sessions):
+    payment = await make_payment(sessions)
+    published = []
+
+    class FakeBroker:
+        async def publish(self, message, **kwargs):
+            published.append((message, kwargs["routing_key"]))
+
+    assert await publish_batch(sessions, FakeBroker(), limit=10) == 1
+    assert published == [({"payment_id": str(payment.id)}, "payments.new")]
+    assert await publish_batch(sessions, FakeBroker(), limit=10) == 0  # nothing left
+
+
+async def test_outbox_keeps_event_when_publish_fails(sessions):
+    await make_payment(sessions)
+
+    class DownBroker:
+        async def publish(self, message, **kwargs):
+            raise ConnectionError("rabbit is down")
+
+    with pytest.raises(ConnectionError):
+        await publish_batch(sessions, DownBroker(), limit=10)
+
+    published = []
+
+    class UpBroker:
+        async def publish(self, message, **kwargs):
+            published.append(message)
+
+    assert await publish_batch(sessions, UpBroker(), limit=10) == 1  # the event survived the failure
+
+
+class FakeMessage:
+    def __init__(self):
+        self.acked = False
+        self.rejected = None
+
+    async def ack(self):
+        self.acked = True
+
+    async def reject(self, requeue=True):
+        self.rejected = requeue
+
+
+async def test_consumer_retries_three_times_then_rejects_to_dlq(monkeypatch):
+    attempts = []
+
+    async def always_fails(*args, **kwargs):
+        attempts.append(1)
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(consumer, "process_payment", always_fails)
+    msg = FakeMessage()
+    await consumer.handle_payment(SimpleNamespace(payment_id=uuid.uuid4()), msg)
+
+    assert len(attempts) == 3
+    assert msg.acked is False
+    assert msg.rejected is False  # reject(requeue=False): RabbitMQ dead-letters it into payments.new.dlq
+
+
+async def test_consumer_acks_after_transient_failure(monkeypatch):
+    attempts = []
+
+    async def fails_once(*args, **kwargs):
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise RuntimeError("transient")
+
+    monkeypatch.setattr(consumer, "process_payment", fails_once)
+    msg = FakeMessage()
+    await consumer.handle_payment(SimpleNamespace(payment_id=uuid.uuid4()), msg)
+
+    assert len(attempts) == 2
+    assert msg.acked is True
+    assert msg.rejected is None
