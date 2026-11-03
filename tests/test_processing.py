@@ -1,5 +1,5 @@
+import asyncio
 import uuid
-from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -9,7 +9,7 @@ from app.models import Payment, PaymentStatus
 from app.outbox import publish_batch
 from app.processing import WebhookError, process_payment
 from app.schemas import PaymentCreate
-from app.services import create_payment
+from app.services import create_payment, request_hash
 from tests.conftest import payment_body
 
 
@@ -120,7 +120,8 @@ async def test_outbox_keeps_event_when_publish_fails(sessions):
 
 
 class FakeMessage:
-    def __init__(self):
+    def __init__(self, body=None):
+        self.body = body if body is not None else f'{{"payment_id": "{uuid.uuid4()}"}}'.encode()
         self.acked = False
         self.rejected = None
 
@@ -140,7 +141,7 @@ async def test_consumer_retries_three_times_then_rejects_to_dlq(monkeypatch):
 
     monkeypatch.setattr(consumer, "process_payment", always_fails)
     msg = FakeMessage()
-    await consumer.handle_payment(SimpleNamespace(payment_id=uuid.uuid4()), msg)
+    await consumer.handle_payment(msg)
 
     assert len(attempts) == 3
     assert msg.acked is False
@@ -157,8 +158,61 @@ async def test_consumer_acks_after_transient_failure(monkeypatch):
 
     monkeypatch.setattr(consumer, "process_payment", fails_once)
     msg = FakeMessage()
-    await consumer.handle_payment(SimpleNamespace(payment_id=uuid.uuid4()), msg)
+    await consumer.handle_payment(msg)
 
     assert len(attempts) == 2
     assert msg.acked is True
     assert msg.rejected is None
+
+
+async def test_invalid_message_goes_straight_to_dlq(monkeypatch):
+    called = []
+
+    async def process(*args, **kwargs):
+        called.append(1)
+
+    monkeypatch.setattr(consumer, "process_payment", process)
+    msg = FakeMessage(body=b'{"not": "a payment event"}')
+    await consumer.handle_payment(msg)
+    assert called == []
+    assert msg.rejected is False
+
+
+async def test_concurrent_duplicates_charge_and_notify_once(sessions):
+    payment = await make_payment(sessions)
+    charges, calls = [], []
+
+    async def slow_gateway():
+        charges.append(1)
+        await asyncio.sleep(0.2)
+        return PaymentStatus.SUCCEEDED
+
+    async with webhook_client(calls=calls) as http:
+        await asyncio.gather(
+            process_payment(sessions, http, payment.id, gateway=slow_gateway),
+            process_payment(sessions, http, payment.id, gateway=slow_gateway),
+        )
+
+    assert len(charges) == 1
+    assert len(calls) == 1
+
+
+async def test_lease_is_released_after_failure_so_retry_can_continue(sessions):
+    payment = await make_payment(sessions)
+
+    async def gateway():
+        return PaymentStatus.SUCCEEDED
+
+    async with webhook_client(status=500) as http:
+        with pytest.raises(WebhookError):
+            await process_payment(sessions, http, payment.id, gateway=gateway)
+
+    async with sessions() as s:
+        stored = await s.get(Payment, payment.id)
+    assert stored.locked_by is None and stored.locked_until is None
+
+
+def test_amount_formatting_does_not_change_idempotency_hash():
+    a = PaymentCreate(**payment_body(amount="100"))
+    b = PaymentCreate(**payment_body(amount="100.00"))
+    assert request_hash(a) == request_hash(b)

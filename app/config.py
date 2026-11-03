@@ -18,6 +18,10 @@ class Settings(BaseSettings):
     max_attempts: int = 3
     retry_base_delay: float = 1.0  # 1s, 2s, 4s
     webhook_timeout: float = 5.0
+    # Messages processed concurrently by one consumer (RabbitMQ prefetch). Keep below the DB pool size.
+    prefetch_count: int = 10
+    # Processing lease: longer than gateway + webhook timeouts, so a live owner keeps it.
+    lease_seconds: int = 60
 
     # Gateway emulation
     gateway_min_delay: float = 2.0

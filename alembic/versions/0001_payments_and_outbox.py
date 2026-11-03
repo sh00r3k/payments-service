@@ -36,6 +36,8 @@ def upgrade() -> None:
         sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
         sa.Column("processed_at", sa.DateTime(timezone=True)),
         sa.Column("webhook_delivered_at", sa.DateTime(timezone=True)),
+        sa.Column("locked_by", sa.Uuid()),
+        sa.Column("locked_until", sa.DateTime(timezone=True)),
         sa.CheckConstraint("amount > 0", name="ck_payments_amount_positive"),
         sa.UniqueConstraint("idempotency_key", name="uq_payments_idempotency_key"),
     )

@@ -2,15 +2,19 @@
 
 Retry policy: up to `max_attempts` (3) with exponential delay 1s, 2s, 4s inside the handler.
 After the last failed attempt the message is rejected without requeue and RabbitMQ moves it
-to payments.new.dlq through the dead-letter exchange.
+to payments.new.dlq through the dead-letter exchange. A message that is not a valid
+PaymentEvent goes to the DLQ at once: retrying it cannot help.
 """
 
 import asyncio
 import logging
+import uuid
 
 import httpx
 from faststream import AckPolicy, FastStream
 from faststream.rabbit import RabbitMessage
+from faststream.rabbit.schemas.channel import Channel
+from pydantic import ValidationError
 
 from app.broker import declare_topology, make_broker, payments_exchange, payments_queue
 from app.config import get_settings
@@ -35,12 +39,26 @@ async def teardown() -> None:
     await http.aclose()
 
 
-@broker.subscriber(payments_queue, payments_exchange, ack_policy=AckPolicy.MANUAL)
-async def handle_payment(event: PaymentEvent, msg: RabbitMessage) -> None:
+@broker.subscriber(
+    payments_queue,
+    payments_exchange,
+    # Bounded concurrency: without prefetch RabbitMQ pushes the whole backlog at once.
+    channel=Channel(prefetch_count=get_settings().prefetch_count),
+    ack_policy=AckPolicy.MANUAL,
+)
+async def handle_payment(msg: RabbitMessage) -> None:
+    try:
+        event = PaymentEvent.model_validate_json(msg.body)
+    except ValidationError:
+        log.error("invalid message %r, sending to DLQ", msg.body[:200])
+        await msg.reject(requeue=False)
+        return
+
     settings = get_settings()
+    owner = uuid.uuid4()  # one lease owner across all attempts of this delivery
     for attempt in range(1, settings.max_attempts + 1):
         try:
-            await process_payment(SessionFactory, http, event.payment_id)
+            await process_payment(SessionFactory, http, event.payment_id, owner)
             await msg.ack()
             return
         except Exception:

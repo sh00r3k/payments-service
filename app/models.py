@@ -3,7 +3,7 @@ import uuid
 from datetime import datetime
 from decimal import Decimal
 
-from sqlalchemy import JSON, DateTime, Enum, Index, Numeric, String, Text, func
+from sqlalchemy import JSON, CheckConstraint, DateTime, Enum, Index, Numeric, String, Text, func
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -47,6 +47,11 @@ class Payment(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     processed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     webhook_delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Processing lease: which handler owns the payment right now and until when.
+    locked_by: Mapped[uuid.UUID | None]
+    locked_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    __table_args__ = (CheckConstraint("amount > 0", name="ck_payments_amount_positive"),)
 
 
 class OutboxEvent(Base):
