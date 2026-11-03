@@ -8,6 +8,7 @@ import logging
 import random
 import time
 import uuid
+from collections import OrderedDict
 from datetime import UTC, datetime, timedelta
 
 import httpx
@@ -25,11 +26,27 @@ class WebhookError(Exception):
     pass
 
 
-async def emulate_gateway() -> PaymentStatus:
-    """External gateway stub: 2-5 s, 90% success. A declined payment is a business result, not an error."""
+_GATEWAY_RESULTS: OrderedDict[str, PaymentStatus] = OrderedDict()
+_GATEWAY_MEMORY = 100_000
+
+
+async def emulate_gateway(idempotency_key: str) -> PaymentStatus:
+    """External gateway stub: 2-5 s, 90% success. A declined payment is a business result, not an error.
+
+    Like a real acquirer it is idempotent by key: a repeated call with the same key returns the
+    first result and does not charge again. This is what protects the customer when the gateway
+    answered but saving its result failed (DB outage) and the attempt is retried. A real gateway
+    keeps the keys on its side; the emulator keeps them in process memory.
+    """
+    if idempotency_key in _GATEWAY_RESULTS:
+        return _GATEWAY_RESULTS[idempotency_key]
     s = get_settings()
     await asyncio.sleep(random.uniform(s.gateway_min_delay, s.gateway_max_delay))
-    return PaymentStatus.SUCCEEDED if random.random() < s.gateway_success_rate else PaymentStatus.FAILED
+    result = PaymentStatus.SUCCEEDED if random.random() < s.gateway_success_rate else PaymentStatus.FAILED
+    _GATEWAY_RESULTS[idempotency_key] = result
+    if len(_GATEWAY_RESULTS) > _GATEWAY_MEMORY:
+        _GATEWAY_RESULTS.popitem(last=False)
+    return result
 
 
 def sign_webhook(body: bytes, timestamp: str, secret: str) -> str:
@@ -50,10 +67,14 @@ async def send_webhook(client: httpx.AsyncClient, payment: Payment) -> None:
         # The same id on every retry: the receiver can deduplicate deliveries.
         "X-Webhook-Id": f"{payment.id}:{payment.status.value}",
     }
+    timeout = get_settings().webhook_timeout
     try:
-        response = await client.post(
-            payment.webhook_url, content=body, headers=headers, timeout=get_settings().webhook_timeout
-        )
+        # httpx timeouts apply per phase (connect, each read); asyncio.timeout caps the whole request,
+        # so a receiver that answers byte by byte cannot outlive the processing lease.
+        async with asyncio.timeout(timeout):
+            response = await client.post(payment.webhook_url, content=body, headers=headers, timeout=timeout)
+    except TimeoutError as exc:
+        raise WebhookError(f"webhook timed out after {timeout}s") from exc
     except httpx.HTTPError as exc:
         raise WebhookError(f"webhook request failed: {exc}") from exc
     if response.status_code >= 300:
@@ -109,7 +130,8 @@ async def process_payment(
 
     - A concurrent duplicate does nothing while the lease is held by another handler.
     - The gateway is called only while the payment is pending, and the result is written with a
-      conditional UPDATE, so a payment is never charged twice.
+      conditional UPDATE. The gateway call carries the payment id as its idempotency key, so a
+      retry after a failure to save the result does not charge the customer twice.
     - The webhook is sent only if it was not delivered yet; a webhook failure on retry never
       charges the customer again.
     - No DB connection is held while waiting for the gateway or the webhook: a backlog in the
@@ -127,7 +149,7 @@ async def process_payment(
             payment = await session.get(Payment, payment_id)
 
         if payment.status is PaymentStatus.PENDING:
-            result = await gateway()
+            result = await gateway(idempotency_key=str(payment_id))
             async with sessions.begin() as session:
                 await session.execute(
                     update(Payment)

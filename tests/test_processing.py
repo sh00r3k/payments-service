@@ -31,7 +31,7 @@ async def test_processing_sets_status_and_delivers_webhook(sessions):
     payment = await make_payment(sessions)
     calls = []
 
-    async def gateway():
+    async def gateway(idempotency_key=None):
         return PaymentStatus.SUCCEEDED
 
     async with webhook_client(calls=calls) as http:
@@ -50,7 +50,7 @@ async def test_redelivered_message_does_not_charge_or_notify_twice(sessions):
     payment = await make_payment(sessions)
     charges, calls = [], []
 
-    async def gateway():
+    async def gateway(idempotency_key=None):
         charges.append(1)
         return PaymentStatus.SUCCEEDED
 
@@ -66,7 +66,7 @@ async def test_webhook_failure_retry_does_not_charge_again(sessions):
     payment = await make_payment(sessions)
     charges = []
 
-    async def gateway():
+    async def gateway(idempotency_key=None):
         charges.append(1)
         return PaymentStatus.FAILED
 
@@ -187,7 +187,7 @@ async def test_concurrent_duplicates_charge_and_notify_once(sessions):
     payment = await make_payment(sessions)
     charges, calls = [], []
 
-    async def slow_gateway():
+    async def slow_gateway(idempotency_key=None):
         charges.append(1)
         await asyncio.sleep(0.2)
         return PaymentStatus.SUCCEEDED
@@ -205,7 +205,7 @@ async def test_concurrent_duplicates_charge_and_notify_once(sessions):
 async def test_lease_is_released_after_failure_so_retry_can_continue(sessions):
     payment = await make_payment(sessions)
 
-    async def gateway():
+    async def gateway(idempotency_key=None):
         return PaymentStatus.SUCCEEDED
 
     async with webhook_client(status=500) as http:
@@ -232,7 +232,7 @@ async def test_webhook_is_signed_and_verifiable(sessions):
     payment = await make_payment(sessions)
     calls = []
 
-    async def gateway():
+    async def gateway(idempotency_key=None):
         return PaymentStatus.SUCCEEDED
 
     async with webhook_client(calls=calls) as http:
@@ -272,7 +272,7 @@ async def test_redelivery_after_owner_crash_waits_for_lease_and_finishes_payment
     await _hold_lease(sessions, payment.id, seconds=0.5)
     monkeypatch.setattr(get_settings(), "lease_poll_interval", 0.1)
 
-    async def gateway():
+    async def gateway(idempotency_key=None):
         return PaymentStatus.SUCCEEDED
 
     calls = []
@@ -312,3 +312,56 @@ async def test_busy_lease_is_not_a_failed_attempt_and_message_is_requeued(sessio
 async def test_unknown_payment_is_acked(sessions):
     async with webhook_client() as http:
         assert await process_payment(sessions, http, uuid.uuid4()) is True
+
+
+async def test_gateway_is_called_with_payment_id_as_idempotency_key(sessions):
+    payment = await make_payment(sessions)
+    keys = []
+
+    async def gateway(idempotency_key):
+        keys.append(idempotency_key)
+        return PaymentStatus.SUCCEEDED
+
+    async with webhook_client() as http:
+        await process_payment(sessions, http, payment.id, gateway=gateway)
+    assert keys == [str(payment.id)]
+
+
+async def test_emulated_gateway_does_not_charge_twice_for_the_same_key(monkeypatch):
+    """Gateway answered, saving the result failed, the attempt is retried: same result, no new charge."""
+    from app import processing
+    from app.config import get_settings
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "gateway_min_delay", 0)
+    monkeypatch.setattr(settings, "gateway_max_delay", 0)
+    charges = []
+    real_random = processing.random.random
+
+    def counting_random():
+        charges.append(1)
+        return real_random()
+
+    monkeypatch.setattr(processing.random, "random", counting_random)
+    key = str(uuid.uuid4())
+    first = await processing.emulate_gateway(key)
+    assert all([await processing.emulate_gateway(key) == first for _ in range(5)])
+    assert len(charges) == 1
+
+
+async def test_slow_webhook_receiver_is_cut_by_total_timeout(sessions, monkeypatch):
+    from app.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "webhook_timeout", 0.2)
+    payment = await make_payment(sessions)
+
+    async def trickle(request):
+        await asyncio.sleep(1)  # each phase may be fast, the whole request is not
+        return httpx.Response(200)
+
+    async def gateway(idempotency_key):
+        return PaymentStatus.SUCCEEDED
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(trickle)) as http:
+        with pytest.raises(WebhookError, match="timed out"):
+            await process_payment(sessions, http, payment.id, gateway=gateway)
